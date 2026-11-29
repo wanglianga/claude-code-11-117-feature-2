@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocState, Layer, Rect } from '../model/types';
 import type { UseStudio } from '../state/useStudio';
 import { rotatedBox } from '../engine/composite';
 import { clampRect, isRectEmpty } from '../engine/geometry';
+import { useLasso } from '../state/useLasso';
+import { CLOSE_SNAP_RADIUS, MIN_ANCHORS_TO_CLOSE } from '../state/lassoSession';
+import { LassoBar } from './LassoPanel';
 
 interface StageProps {
   studio: UseStudio;
@@ -51,11 +54,37 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const [spacePan, setSpacePan] = useState(false);
   const panRef = useRef<{ px: number; py: number; sl: number; st: number } | null>(null);
-  const [tool, setTool] = useState<'select' | 'crop'>('select');
+  const [tool, setTool] = useState<'select' | 'crop' | 'lasso'>('select');
   const [outline, setOutline] = useState(true);
 
   const W = doc.canvasW;
   const H = doc.canvasH;
+
+  // 磁性套索：亮度取自合成后的舞台字节；工具切换/源图变化由 hook 内部处理
+  const lasso = useLasso(stageBytes, W, H, tool === 'lasso');
+  const lassoSnap = lasso.snap;
+
+  // 选区掩码底纹：按 (selection, W, H) 缓存为离屏画布，叠加时一次性放大
+  const maskCanvas = useMemo(() => {
+    const sel = lassoSnap.selection;
+    if (!sel) return null;
+    const cv = document.createElement('canvas');
+    cv.width = W;
+    cv.height = H;
+    const c2 = cv.getContext('2d');
+    if (!c2) return null;
+    const img = c2.createImageData(W, H);
+    for (let i = 0; i < W * H; i++) {
+      if (sel.mask[i]) {
+        img.data[i * 4] = 99;
+        img.data[i * 4 + 1] = 211;
+        img.data[i * 4 + 2] = 255;
+        img.data[i * 4 + 3] = 70;
+      }
+    }
+    c2.putImageData(img, 0, 0);
+    return cv;
+  }, [lassoSnap.selection, W, H]);
 
   // 绘制像素：按整数倍放大，禁用平滑
   useEffect(() => {
@@ -126,7 +155,58 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
       ctx.lineWidth = 1;
       ctx.strokeRect(px + 0.5, py + 0.5, zoom - 1, zoom - 1);
     }
-  }, [doc, zoom, W, H, cursor, outline]);
+
+    // 磁性套索：选区底纹 → 闭合边界 → 已确认边 → 预览路径 → 锚点
+    if (lassoSnap.selection) {
+      if (maskCanvas) {
+        ctx.drawImage(maskCanvas, 0, 0, W * zoom, H * zoom);
+      }
+      const b = lassoSnap.selection.boundary;
+      if (b.length > 1) {
+        ctx.strokeStyle = 'rgba(99,211,255,0.95)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        b.forEach((p, i) => {
+          const px = (p.x + 0.5) * zoom;
+          const py = (p.y + 0.5) * zoom;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+    const strokePath = (path: Array<{ x: number; y: number }>, color: string, dash: number[]) => {
+      if (path.length < 2) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      path.forEach((p, i) => {
+        const px = (p.x + 0.5) * zoom;
+        const py = (p.y + 0.5) * zoom;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+    for (const e of lassoSnap.edges) strokePath(e, 'rgba(89,217,155,0.95)', []);
+    if (lassoSnap.preview) strokePath(lassoSnap.preview, 'rgba(255,209,102,0.95)', [4, 3]);
+    lassoSnap.anchors.forEach((a, i) => {
+      const cx = (a.x + 0.5) * zoom;
+      const cy = (a.y + 0.5) * zoom;
+      ctx.fillStyle = i === 0 ? '#59d99b' : '#ffffff';
+      ctx.fillRect(cx - 2, cy - 2, 4, 4);
+      if (i === 0 && lassoSnap.phase === 'active' && lassoSnap.anchors.length >= MIN_ANCHORS_TO_CLOSE) {
+        ctx.strokeStyle = 'rgba(89,217,155,0.9)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(3, zoom * 0.5), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    });
+  }, [doc, zoom, W, H, cursor, outline, lassoSnap, maskCanvas]);
 
   const toCanvas = useCallback(
     (clientX: number, clientY: number) => {
@@ -157,6 +237,23 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
       cv.setPointerCapture(ev.pointerId);
       const px = Math.floor(x);
       const py = Math.floor(y);
+      if (tool === 'lasso') {
+        if (px < 0 || py < 0 || px >= W || py >= H) return;
+        const first = lassoSnap.anchors[0];
+        // 回到首锚附近（且锚点足够）→ 闭合；否则固定新锚
+        if (
+          lassoSnap.phase === 'active' &&
+          lassoSnap.anchors.length >= MIN_ANCHORS_TO_CLOSE &&
+          first &&
+          Math.abs(px - first.x) <= CLOSE_SNAP_RADIUS &&
+          Math.abs(py - first.y) <= CLOSE_SNAP_RADIUS
+        ) {
+          lasso.close();
+        } else {
+          lasso.addAnchorAt(px, py);
+        }
+        return;
+      }
       if (tool === 'crop') {
         dragRef.current = {
           kind: 'crop',
@@ -184,7 +281,7 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
         studio.selectLayer(null);
       }
     },
-    [doc, studio, toCanvas, tool, spacePan],
+    [doc, studio, toCanvas, tool, spacePan, lasso, lassoSnap, W, H],
   );
 
   const onPointerMove = useCallback(
@@ -205,6 +302,12 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
       if (px >= 0 && py >= 0 && px < W && py < H) setCursor({ x, y });
       else setCursor(null);
 
+      if (tool === 'lasso') {
+        // 磁性套索：移动即预览“末锚 → 目标”的最低代价路
+        if (px >= 0 && py >= 0 && px < W && py < H) lasso.previewTo(px, py);
+        return;
+      }
+
       const d = dragRef.current;
       if (d.kind === 'layer') {
         if (!d.moved) {
@@ -222,7 +325,7 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
         studio.setPreviewCropRect(clampRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, W, H));
       }
     },
-    [studio, toCanvas, W, H],
+    [studio, toCanvas, W, H, tool, lasso],
   );
 
   const finishDrag = useCallback(() => {
@@ -243,12 +346,61 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
 
   const onDoubleClick = useCallback(
     (ev: React.MouseEvent) => {
+      if (tool === 'lasso') {
+        lasso.close();
+        return;
+      }
       const { x, y } = toCanvas(ev.clientX, ev.clientY);
       const hit = layerAt(doc, Math.floor(x), Math.floor(y));
       if (hit) studio.rotateLayer(hit.id, 1);
     },
-    [doc, studio, toCanvas],
+    [doc, studio, toCanvas, tool, lasso],
   );
+
+  // 套索快捷键（捕获阶段，先于全局撤销/删层处理）：Esc 取消 · Backspace/Delete 撤锚 · Enter 闭合
+  useEffect(() => {
+    if (tool !== 'lasso') return;
+    const onKey = (ev: KeyboardEvent) => {
+      const t = ev.target as HTMLElement | null;
+      if (t && /INPUT|TEXTAREA|SELECT/.test(t.tagName)) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        lasso.cancel();
+      } else if (ev.key === 'Backspace' || ev.key === 'Delete') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        lasso.undoAnchor();
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        lasso.close();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [tool, lasso]);
+
+  // 测试/自动化钩子：只读套索状态（E2E 核对用，不参与业务逻辑）
+  useEffect(() => {
+    const api = {
+      state: () => ({
+        phase: lassoSnap.phase,
+        anchors: lassoSnap.anchors.length,
+        edges: lassoSnap.edges.length,
+        previewLen: lassoSnap.preview ? lassoSnap.preview.length : 0,
+        previewPending: lassoSnap.previewPending,
+        selectionCount: lassoSnap.selection ? lassoSnap.selection.count : null,
+        selfIntersect: lassoSnap.selection ? lassoSnap.selection.selfIntersect : null,
+        notice: lassoSnap.notice,
+        metrics: lassoSnap.metrics,
+      }),
+    };
+    (window as unknown as { __pixelLabLasso?: typeof api }).__pixelLabLasso = api;
+    return () => {
+      delete (window as unknown as { __pixelLabLasso?: typeof api }).__pixelLabLasso;
+    };
+  }, [lassoSnap]);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -307,6 +459,14 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
           >
             裁切
           </button>
+          <button
+            className={tool === 'lasso' ? 'on' : ''}
+            onClick={() => setTool('lasso')}
+            data-testid="tool-lasso"
+            title="磁性套索：沿轮廓点选，锚点间自动贴合边缘，闭合生成选区"
+          >
+            套索
+          </button>
         </div>
         <label className="check">
           <input type="checkbox" checked={outline} onChange={(e) => setOutline(e.target.checked)} />
@@ -353,10 +513,19 @@ export function StageCanvas({ studio, zoom, setZoom }: StageProps) {
             onPointerCancel={onPointerUp}
             onPointerLeave={() => setCursor(null)}
             onDoubleClick={onDoubleClick}
-            style={{ cursor: spacePan ? 'grab' : tool === 'crop' ? 'crosshair' : 'default' }}
+            style={{ cursor: spacePan ? 'grab' : tool === 'select' ? 'default' : 'crosshair' }}
           />
         </div>
       </div>
+      {(tool === 'lasso' || lassoSnap.selection) && (
+        <LassoBar
+          snap={lassoSnap}
+          onUndo={lasso.undoAnchor}
+          onClose={lasso.close}
+          onCancel={lasso.cancel}
+          onClear={lasso.clearSelection}
+        />
+      )}
       <div className="stage-foot">
         <span data-testid="cursor-pos">
           {cursorPixel ? `(${cursorPixel.x}, ${cursorPixel.y})` : '移入画布查看像素'}

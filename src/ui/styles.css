@@ -396,6 +396,55 @@ code,
   color: var(--muted);
   flex-wrap: wrap;
 }
+
+/* ---------- 磁性套索 ---------- */
+.lasso-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  background: rgba(99, 211, 255, 0.04);
+  font-size: 11px;
+}
+.lasso-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.lasso-state {
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.lasso-metrics {
+  color: var(--muted);
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 10.5px;
+}
+.lasso-selection {
+  color: var(--ok);
+  white-space: nowrap;
+}
+.lasso-notice {
+  color: var(--warn);
+  background: rgba(255, 200, 87, 0.08);
+  border: 1px solid rgba(255, 200, 87, 0.35);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.lasso-actions {
+  display: flex;
+  gap: 6px;
+}
+.lasso-actions button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.lasso-bar .hint {
+  color: var(--muted);
+}
 .main-lower {
   display: grid;
   grid-template-columns: minmax(220px, 0.8fr) minmax(320px, 1.2fr);
